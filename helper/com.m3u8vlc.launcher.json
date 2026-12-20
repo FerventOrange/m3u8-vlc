@@ -1,0 +1,7 @@
+{
+  "name": "com.m3u8vlc.launcher",
+  "description": "Opens .m3u8 streams in VLC",
+  "path": "vlc-host.bat",
+  "type": "stdio",
+  "allowed_origins": ["chrome-extension://geacfafnabkcgdpfdfbchpmgidgpkngn/"]
+}

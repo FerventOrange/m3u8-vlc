@@ -1,10 +1,11 @@
 {
   "manifest_version": 3,
   "name": "M3U8 to VLC",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Detects .m3u8 streams and offers to open them in VLC.",
   "minimum_chrome_version": "106",
-  "permissions": ["webRequest", "scripting"],
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEApO1Nvr3+sRS9CG4RteSuvNVx6uZbTIq6B7RzuwjOoObEwc9Cd2SLR72g1ZrFzCPrygNtDhSYpA3sgFas0itXZpAor/Hl5SsqsUoYwojKESixhCXYDSRU+do9tLcYAhbEQlXRCkQfdPpAXXEm9DPvuaGMTUlg/6T0yxD1rmrriJi2xwlrVACYBQDD9LIpVEBefAF5V3tXre8wNd89WxIuXuxqGhWTuFFXgAt0hNlzjh4VwR0XBIYZq8UGFaRYCIqE1vowbeKFBuW29IBjWaqHUSj3DPzakDM7HYtrI/4pDGxZBvAJvwWWL+0Ztc1+tpgTrrirTuG5M+8TtLycSoQuawIDAQAB",
+  "permissions": ["webRequest", "scripting", "nativeMessaging"],
   "host_permissions": ["<all_urls>"],
   "background": {
     "service_worker": "background.js"

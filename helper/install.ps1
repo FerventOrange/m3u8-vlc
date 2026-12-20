@@ -1,12 +1,16 @@
-# Registers the vlc:// protocol for the current user (no admin needed).
-# Run again after moving this folder or reinstalling VLC. Use -Uninstall to remove.
+# Registers the native messaging host for Chrome, for the current user (no admin needed).
+# Run again after moving this folder. Use -Uninstall to remove.
 param([switch]$Uninstall)
 
-$key = 'HKCU:\Software\Classes\vlc'
+$hostKey = 'HKCU:\Software\Google\Chrome\NativeMessagingHosts\com.m3u8vlc.launcher'
+$oldProtocolKey = 'HKCU:\Software\Classes\vlc' # vlc:// handler from v1.0, no longer used
+
+$oldCommand = (Get-ItemProperty -LiteralPath "$oldProtocolKey\shell\open\command" -ErrorAction SilentlyContinue).'(default)'
+if ($oldCommand -like '*vlc-launch.ps1*') { Remove-Item -LiteralPath $oldProtocolKey -Recurse } # only if it's ours
 
 if ($Uninstall) {
-    Remove-Item -LiteralPath $key -Recurse -ErrorAction SilentlyContinue
-    Write-Host 'vlc:// protocol removed.'
+    Remove-Item -LiteralPath $hostKey -Recurse -ErrorAction SilentlyContinue
+    Write-Host 'VLC helper removed.'
     return
 }
 
@@ -17,16 +21,8 @@ if (-not $vlc -or -not (Test-Path -LiteralPath $vlc)) {
     exit 1
 }
 
-$launcher = Join-Path $PSScriptRoot 'vlc-launch.ps1'
-$ps = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
-$conhost = "$env:SystemRoot\System32\conhost.exe"
-# conhost --headless keeps the PowerShell window from flashing.
-$command = "`"$conhost`" --headless `"$ps`" -NoProfile -NonInteractive -ExecutionPolicy Bypass " +
-           "-File `"$launcher`" -Vlc `"$vlc`" -Link `"%1`""
+$manifest = Join-Path $PSScriptRoot 'com.m3u8vlc.launcher.json'
+New-Item -Path $hostKey -Force | Out-Null
+Set-ItemProperty -LiteralPath $hostKey -Name '(default)' -Value $manifest
 
-New-Item -Path "$key\shell\open\command" -Force | Out-Null
-Set-ItemProperty -LiteralPath $key -Name '(default)' -Value 'URL:VLC stream'
-Set-ItemProperty -LiteralPath $key -Name 'URL Protocol' -Value ''
-Set-ItemProperty -LiteralPath "$key\shell\open\command" -Name '(default)' -Value $command
-
-Write-Host "vlc:// registered -> $vlc"
+Write-Host "VLC helper registered (VLC: $vlc). Reload the extension in chrome://extensions."

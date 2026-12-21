@@ -1,35 +1,88 @@
-// The URL filter is applied inside the browser, so this worker only wakes
-// for requests whose URL contains ".m3u8", or when the toast's Open is clicked.
+// Stays light: Chrome filters requests before this worker sees them.
+//  - Always: wakes only for URLs whose path ends in ".m3u8" (any case).
+//  - For 30s after a page or frame loads in a tab: also checks that tab's data
+//    requests for an HLS content type (streams served from URLs without ".m3u8").
+//    The check is removed when the window ends or a stream is found. Frames loading
+//    inside the page can start at most 2 extra windows per page load.
 
 const HOST = "com.m3u8vlc.launcher"; // native messaging host registered by helper/install.ps1
+const WATCH_MS = 30000;
+const HLS_TYPE = /^\s*(application|audio)\/(vnd\.apple\.mpegurl|x-mpegurl|mpegurl)\b/i;
 
 const prompted = new Set(); // documents already prompted (lost on worker suspend; the page guard covers that)
+const watchers = new Map(); // tabId -> { listener, timer }
+const frameWindows = new Map(); // tabId -> windows started by frame loads since the last page load
+const MAX_FRAME_WINDOWS = 2;
+
+function found(details) {
+  if (details.tabId < 0) return; // not from a tab (extension, service worker, prefetch)
+  stopWatching(details.tabId);
+  const key = details.documentId || `${details.tabId}:${details.frameId}`;
+  if (prompted.has(key)) return;
+  if (prompted.size > 200) prompted.clear();
+  prompted.add(key);
+
+  // The origin that requested the stream; some servers refuse requests without it as Referer.
+  const referrer = /^https?:\/\//i.test(details.initiator || "") ? details.initiator + "/" : "";
+  chrome.scripting
+    .executeScript({
+      target: { tabId: details.tabId, frameIds: [0] },
+      func: showToast,
+      args: [details.url, referrer],
+    })
+    .catch(() => {}); // restricted pages (chrome://, Web Store) cannot be scripted
+}
 
 chrome.webRequest.onBeforeRequest.addListener(
   (details) => {
-    if (details.tabId < 0) return; // not from a tab (extension, prefetch, etc.)
-
-    const key = details.documentId || `${details.tabId}:${details.frameId}`;
-    if (prompted.has(key)) return;
-    if (prompted.size > 200) prompted.clear();
-    prompted.add(key);
-
-    chrome.scripting
-      .executeScript({
-        target: { tabId: details.tabId, frameIds: [0] },
-        func: showToast,
-        args: [details.url],
-      })
-      .catch(() => {}); // restricted pages (chrome://, Web Store) cannot be scripted
+    try {
+      if (/\.m3u8$/i.test(new URL(details.url).pathname)) found(details); // skip ".m3u8" only in the query
+    } catch {}
   },
-  { urls: ["*://*/*.m3u8*"], types: ["xmlhttprequest", "media", "other"] }
+  { urls: ["*://*/*.m3u8*", "*://*/*.M3U8*", "*://*/*.M3u8*", "*://*/*.m3U8*"], types: ["xmlhttprequest", "media", "other"] }
+);
+
+function stopWatching(tabId) {
+  const w = watchers.get(tabId);
+  if (!w) return;
+  chrome.webRequest.onHeadersReceived.removeListener(w.listener);
+  clearTimeout(w.timer);
+  watchers.delete(tabId);
+}
+
+chrome.webNavigation.onCommitted.addListener(
+  ({ tabId, frameId }) => {
+    if (tabId < 0) return;
+    if (frameId === 0) {
+      frameWindows.set(tabId, 0);
+    } else {
+      if (watchers.has(tabId)) return; // a frame loading doesn't extend the window
+      const n = frameWindows.get(tabId) ?? 0;
+      if (n >= MAX_FRAME_WINDOWS) return; // pages that keep reloading frames (ads) can't keep it on
+      if (frameWindows.size > 200) frameWindows.clear();
+      frameWindows.set(tabId, n + 1);
+    }
+    stopWatching(tabId);
+    const listener = (details) => {
+      const type = details.responseHeaders?.find((h) => h.name.toLowerCase() === "content-type");
+      if (type && HLS_TYPE.test(type.value || "")) found(details);
+    };
+    chrome.webRequest.onHeadersReceived.addListener(
+      listener,
+      { urls: ["<all_urls>"], types: ["xmlhttprequest", "media"], tabId },
+      ["responseHeaders"]
+    );
+    watchers.set(tabId, { listener, timer: setTimeout(() => stopWatching(tabId), WATCH_MS) });
+  },
+  { url: [{ schemes: ["http", "https"] }] }
 );
 
 // Open requests come only from the injected toast (pages can't message this extension).
 chrome.runtime.onMessage.addListener((msg, sender, reply) => {
   if (sender.id !== chrome.runtime.id || !sender.tab || typeof msg?.open !== "string") return;
+  const referrer = typeof msg.referrer === "string" ? msg.referrer : "";
   if (!/^https?:\/\//i.test(msg.open)) return reply({ ok: false, error: "Not an http(s) URL" });
-  chrome.runtime.sendNativeMessage(HOST, { url: msg.open }, (res) => {
+  chrome.runtime.sendNativeMessage(HOST, { url: msg.open, referrer }, (res) => {
     if (chrome.runtime.lastError) {
       const m = chrome.runtime.lastError.message || "";
       const error = /not found/i.test(m)
@@ -46,7 +99,7 @@ chrome.runtime.onMessage.addListener((msg, sender, reply) => {
 });
 
 // Runs in the page's isolated world. Must be self-contained.
-function showToast(streamUrl) {
+function showToast(streamUrl, referrer) {
   if (window.__m3u8vlcShown) return; // once per page load
   window.__m3u8vlcShown = true;
 
@@ -95,7 +148,7 @@ function showToast(streamUrl) {
     openBtn.setAttribute("aria-disabled", "true");
     msg.textContent = "Opening\u2026";
     try {
-      chrome.runtime.sendMessage({ open: streamUrl }, (res) => done(chrome.runtime.lastError ? reloaded : res));
+      chrome.runtime.sendMessage({ open: streamUrl, referrer }, (res) => done(chrome.runtime.lastError ? reloaded : res));
     } catch {
       done(reloaded); // throws "Extension context invalidated" after a reload
     }

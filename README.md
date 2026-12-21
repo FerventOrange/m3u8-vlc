@@ -4,7 +4,9 @@ A small Chrome extension. When a tab loads an `.m3u8` (HLS) stream, a small toas
 
 ## How it stays light
 
-- It has no content scripts and no persistent background page. The service worker only wakes when Chrome sees a request whose URL contains `.m3u8`, or when you click **Open**. Chrome filters requests itself.
+- No content scripts and no persistent background page. Chrome filters requests itself and only wakes the service worker when one matches.
+- **Always on, nearly free:** requests whose URL path ends in `.m3u8` (any case).
+- **Only for 30 seconds after a page loads:** that tab's data requests (`xmlhttprequest`/`media`) are checked for an HLS content type, which catches streams served from URLs without `.m3u8`. The check is removed when the 30 seconds end or a stream is found, so long-running tabs cost nothing. A frame loading inside the page (such as a video player) starts a new window only if none is running, and at most 2 times per page load, so pages that keep reloading ad frames can't keep it on.
 - The toast is injected only into tabs where a stream was found, and only once per page load. It hides itself after 20 seconds, but waits while you hover over it or it has focus.
 
 ## Install
@@ -20,15 +22,15 @@ To remove the helper: `powershell -ExecutionPolicy Bypass -File helper\install.p
 
 ## How it works
 
-- `extension/background.js` listens with `webRequest.onBeforeRequest` filtered to `*://*/*.m3u8*`. On the first match in a page, it injects the toast.
-- **Open** sends the stream URL to the native host (`helper\vlc-host.ps1`) with `chrome.runtime.sendNativeMessage`. Only this extension's ID can start the host, and web pages can't message the extension. The host accepts only `http`/`https` URLs and starts `vlc.exe "<url>"`. There's no URL length limit and no "open external app" prompt.
+- `extension/background.js` listens with `webRequest.onBeforeRequest` filtered to `*://*/*.m3u8*`. For 30 seconds after a page or frame commit (`webNavigation.onCommitted`), it also adds a per-tab `webRequest.onHeadersReceived` listener that checks `Content-Type` for HLS types. On the first match in a page, it injects the toast.
+- **Open** sends the stream URL, plus the origin of the frame that requested it, to the native host (`helper\vlc-host.ps1`) with `chrome.runtime.sendNativeMessage`. Only this extension's ID can start the host, and web pages can't message the extension. The host accepts only `http`/`https` URLs and starts `vlc.exe "<url>" ":http-referrer=<origin>/"`. Many stream servers refuse requests without that Referer. There's no URL length limit and no "open external app" prompt.
 - If the helper isn't installed or VLC fails to start, the toast shows the error and a **Retry** button.
 
 ## Limits
 
 - Chrome only. Edge and other Chromium browsers read native hosts from their own registry keys, which `install.ps1` doesn't write.
-- It only detects streams whose URL contains `.m3u8`. Streams served from URLs without that extension are not seen.
-- Some sites check the `Referer` header or cookies. VLC doesn't send the browser's, so those streams can fail to play in VLC.
+- A stream whose URL has no `.m3u8` is only caught in the first 30 seconds after the page (or a frame) loads. If its player starts later, reload the page and press play sooner.
+- VLC gets the requesting site as `Referer`, but not your cookies or the `Origin` header, so streams that need those can still fail.
 
 ## Test
 

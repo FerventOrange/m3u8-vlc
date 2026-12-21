@@ -1,5 +1,5 @@
 # Chrome native messaging host: reads one {"url": "..."} message on stdin,
-# opens the URL in VLC as a network stream, and replies {"ok": true|false}.
+# opens the URL in VLC as a network stream (with an optional "referrer"), and replies {"ok": true|false}.
 # Only http(s) URLs are accepted.
 
 function Get-StreamUrl([string]$Raw) {
@@ -8,6 +8,14 @@ function Get-StreamUrl([string]$Raw) {
     if ($uri.Scheme -ne 'http' -and $uri.Scheme -ne 'https') { return $null }
     # AbsoluteUri percent-encodes quotes and spaces, so it is safe inside one quoted argument.
     return $uri.AbsoluteUri
+}
+
+# Reduces a referrer to "scheme://host[:port]/" so it can't carry quotes or extra VLC options.
+function Get-Referrer([string]$Raw) {
+    $uri = $null
+    if (-not $Raw -or -not [Uri]::TryCreate($Raw, [UriKind]::Absolute, [ref]$uri)) { return $null }
+    if ($uri.Scheme -ne 'http' -and $uri.Scheme -ne 'https') { return $null }
+    return $uri.GetLeftPart([UriPartial]::Authority) + '/'
 }
 
 function Get-VlcPath {
@@ -56,7 +64,10 @@ $vlc = Get-VlcPath
 if (-not $vlc) { Send-Reply @{ ok = $false; error = 'VLC is not installed' }; exit 0 }
 
 try {
-    Start-Process -FilePath $vlc -ArgumentList "`"$url`""
+    $vlcArgs = "`"$url`""
+    $ref = if ($msg.referrer -is [string]) { Get-Referrer $msg.referrer } else { $null }
+    if ($ref) { $vlcArgs += " `":http-referrer=$ref`"" } # per-item option: VLC sends it as the Referer header
+    Start-Process -FilePath $vlc -ArgumentList $vlcArgs
     Send-Reply @{ ok = $true }
 } catch {
     Send-Reply @{ ok = $false; error = 'VLC failed to start' }

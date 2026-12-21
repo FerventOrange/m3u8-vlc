@@ -1,4 +1,4 @@
-# Checks URL validation in vlc-host.ps1. Run: powershell -File helper\test-host.ps1
+# Checks URL and referrer validation in vlc-host.ps1. Run: powershell -File helper\test-host.ps1
 . "$PSScriptRoot\vlc-host.ps1"
 
 $long = 'https://usher.ttvnw.net/api/channel/hls/x.m3u8?token=' + ('%7B%22a%22%3A1%7D' * 200)
@@ -11,10 +11,22 @@ $cases = @(
     @('', $null)
 )
 
+$refCases = @(
+    @('https://gooz.aapmains.net/', 'https://gooz.aapmains.net/'),
+    @('https://player.example.com:8443/embed/1?x="y z', 'https://player.example.com:8443/'),
+    @('javascript:alert(1)', $null),
+    @('" --extraintf=lua', $null),
+    @('', $null)
+)
+
 $failed = 0
 foreach ($c in $cases) {
     $got = Get-StreamUrl $c[0]
-    if ($got -ne $c[1]) { $failed++; Write-Host "FAIL $($c[0]) -> '$got' (want '$($c[1])')" }
+    if ($got -ne $c[1]) { $failed++; Write-Host "FAIL url $($c[0]) -> '$got' (want '$($c[1])')" }
+}
+foreach ($c in $refCases) {
+    $got = Get-Referrer $c[0]
+    if ($got -ne $c[1]) { $failed++; Write-Host "FAIL referrer $($c[0]) -> '$got' (want '$($c[1])')" }
 }
 if ($failed) { exit 1 }
-Write-Host "All $($cases.Count) cases passed."
+Write-Host "All $($cases.Count + $refCases.Count) cases passed."

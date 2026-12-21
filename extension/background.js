@@ -4,32 +4,112 @@
 //    requests for an HLS content type (streams served from URLs without ".m3u8").
 //    The check is removed when the window ends or a stream is found. Frames loading
 //    inside the page can start at most 2 extra windows per page load.
+// Requests a page's service worker makes (P2P players, offline caches) carry no tab;
+// those are matched to the tab of the same site (or of an iframe from that site).
+// All state is in memory and bounded; losing it on worker suspend only allows a repeat toast.
 
 const HOST = "com.m3u8vlc.launcher"; // native messaging host registered by helper/install.ps1
 const WATCH_MS = 30000;
+const MAX_FRAME_WINDOWS = 2;
+const CAP = 200;
 const HLS_TYPE = /^\s*(application|audio)\/(vnd\.apple\.mpegurl|x-mpegurl|mpegurl)\b/i;
 
-const prompted = new Set(); // documents already prompted (lost on worker suspend; the page guard covers that)
+// tabId -> { page, prompted, seen, frameWindows }
+//   page: origin+path+hash of the current page; prompted: a toast was shown for it;
+//   seen: streams (origin+path) already handled in this tab, so variants, live refreshes and
+//   the previous episode's stream never prompt; frameWindows: header checks started by frames.
+const tabs = new Map();
 const watchers = new Map(); // tabId -> { listener, timer }
-const frameWindows = new Map(); // tabId -> windows started by frame loads since the last page load
-const MAX_FRAME_WINDOWS = 2;
+const swOwners = new Map(); // folder (origin+dir) of a stream a service worker fetched -> tabId it belongs to
+const swTabs = new Map(); // service-worker origin -> tabId (-1: none), until that tab or site loads a page
+const swPending = new Set(); // service-worker origins with a tab lookup in flight
+const frameOrigins = new Map(); // origin of an iframe -> tabId (players embedded from another site)
 
-function found(details) {
-  if (details.tabId < 0) return; // not from a tab (extension, service worker, prefetch)
-  stopWatching(details.tabId);
-  const key = details.documentId || `${details.tabId}:${details.frameId}`;
-  if (prompted.has(key)) return;
-  if (prompted.size > 200) prompted.clear();
-  prompted.add(key);
+const capSet = (m, k, v) => (m.size >= CAP && m.clear(), m.set(k, v));
+
+function parse(url) {
+  try {
+    const u = new URL(url);
+    return u.protocol === "http:" || u.protocol === "https:" ? u : null;
+  } catch {
+    return null; // no initiator, or "null" (extension, sandboxed frame)
+  }
+}
+const pageKey = (u) => u.origin + u.pathname + u.hash; // query changes (replaceState timestamps) aren't a new page
+
+function tabState(tabId) {
+  let t = tabs.get(tabId);
+  if (!t) capSet(tabs, tabId, (t = { page: "", prompted: false, seen: new Set(), frameWindows: 0 }));
+  return t;
+}
+
+// Drop everything that points at a tab (it closed or loaded a new page).
+let dropSeq = 0;
+const droppedAt = new Map(); // tabId -> dropSeq when last dropped, so a lookup that spans a drop is discarded
+function dropTab(tabId) {
+  capSet(droppedAt, tabId, ++dropSeq);
+  tabs.delete(tabId);
+  stopWatching(tabId);
+  for (const m of [swOwners, swTabs, frameOrigins]) for (const [k, v] of m) if (v === tabId) m.delete(k);
+}
+
+async function tabForWorker(u) {
+  if (swTabs.has(u.origin)) return swTabs.get(u.origin);
+  // Host permission covers the url filter; no "tabs" permission needed. Match patterns can't carry a port.
+  const found = await chrome.tabs.query({ url: `${u.protocol}//${u.hostname}/*` });
+  const tab = found.find((t) => t.active) || found[0];
+  const tabId = tab ? tab.id : frameOrigins.get(u.origin) ?? -1;
+  capSet(swTabs, u.origin, tabId);
+  return tabId;
+}
+
+// The tab owning this stream's folder or any parent folder (variants often sit in subfolders).
+function ownerOf(u) {
+  for (let dir = u.pathname; (dir = dir.slice(0, dir.lastIndexOf("/", dir.length - 2) + 1)); ) {
+    const owner = swOwners.get(u.origin + dir);
+    if (owner !== undefined) return owner;
+    if (dir === "/") break;
+  }
+}
+
+async function found(details) {
+  const stream = parse(details.url);
+  if (!stream) return;
+  const streamKey = stream.origin + stream.pathname;
+  let tabId = details.tabId;
+
+  if (tabId < 0) {
+    const owner = ownerOf(stream); // a live refresh or quality variant of a stream already placed
+    if (owner !== undefined) {
+      tabId = owner;
+    } else {
+      const w = parse(details.initiator);
+      if (!w || swPending.has(w.origin)) return;
+      swPending.add(w.origin);
+      const seq = dropSeq;
+      try {
+        tabId = await tabForWorker(w);
+      } finally {
+        swPending.delete(w.origin);
+      }
+      if (tabId < 0) return;
+      if ((droppedAt.get(tabId) || 0) > seq) return swTabs.delete(w.origin); // tab closed or moved on meanwhile
+      capSet(swOwners, stream.origin + stream.pathname.slice(0, stream.pathname.lastIndexOf("/") + 1), tabId);
+    }
+  }
+
+  stopWatching(tabId);
+  const t = tabState(tabId);
+  if (t.seen.has(streamKey)) return;
+  if (t.seen.size >= CAP) t.seen.clear();
+  t.seen.add(streamKey);
+  if (t.prompted) return; // one toast per page
+  t.prompted = true;
 
   // The origin that requested the stream; some servers refuse requests without it as Referer.
-  const referrer = /^https?:\/\//i.test(details.initiator || "") ? details.initiator + "/" : "";
+  const referrer = parse(details.initiator) ? details.initiator + "/" : "";
   chrome.scripting
-    .executeScript({
-      target: { tabId: details.tabId, frameIds: [0] },
-      func: showToast,
-      args: [details.url, referrer],
-    })
+    .executeScript({ target: { tabId, frameIds: [0] }, func: showToast, args: [details.url, referrer] })
     .catch(() => {}); // restricted pages (chrome://, Web Store) cannot be scripted
 }
 
@@ -50,32 +130,50 @@ function stopWatching(tabId) {
   watchers.delete(tabId);
 }
 
-chrome.webNavigation.onCommitted.addListener(
-  ({ tabId, frameId }) => {
-    if (tabId < 0) return;
-    if (frameId === 0) {
-      frameWindows.set(tabId, 0);
-    } else {
-      if (watchers.has(tabId)) return; // a frame loading doesn't extend the window
-      const n = frameWindows.get(tabId) ?? 0;
-      if (n >= MAX_FRAME_WINDOWS) return; // pages that keep reloading frames (ads) can't keep it on
-      if (frameWindows.size > 200) frameWindows.clear();
-      frameWindows.set(tabId, n + 1);
-    }
-    stopWatching(tabId);
-    const listener = (details) => {
-      const type = details.responseHeaders?.find((h) => h.name.toLowerCase() === "content-type");
-      if (type && HLS_TYPE.test(type.value || "")) found(details);
-    };
-    chrome.webRequest.onHeadersReceived.addListener(
-      listener,
-      { urls: ["<all_urls>"], types: ["xmlhttprequest", "media"], tabId },
-      ["responseHeaders"]
-    );
-    watchers.set(tabId, { listener, timer: setTimeout(() => stopWatching(tabId), WATCH_MS) });
-  },
-  { url: [{ schemes: ["http", "https"] }] }
-);
+const httpOnly = { url: [{ schemes: ["http", "https"] }] };
+
+chrome.webNavigation.onCommitted.addListener(({ tabId, frameId, url }) => {
+  if (tabId < 0) return;
+  const u = parse(url);
+  if (u) swTabs.delete(u.origin); // a page or frame of this site loaded: look its tab up again next time
+  if (frameId === 0) {
+    dropTab(tabId); // a new page: forget its streams, owners and lookups
+    tabState(tabId).page = u ? pageKey(u) : "";
+  } else {
+    const t = tabState(tabId);
+    if (u) capSet(frameOrigins, u.origin, tabId);
+    if (watchers.has(tabId)) return; // a frame loading doesn't extend the window
+    if (t.frameWindows >= MAX_FRAME_WINDOWS) return; // pages that keep reloading frames (ads) can't keep it on
+    t.frameWindows++;
+  }
+
+  stopWatching(tabId);
+  const listener = (details) => {
+    const type = details.responseHeaders?.find((h) => h.name.toLowerCase() === "content-type");
+    if (type && HLS_TYPE.test(type.value || "")) found(details);
+  };
+  chrome.webRequest.onHeadersReceived.addListener(
+    listener,
+    { urls: ["<all_urls>"], types: ["xmlhttprequest", "media"], tabId },
+    ["responseHeaders"]
+  );
+  watchers.set(tabId, { listener, timer: setTimeout(() => stopWatching(tabId), WATCH_MS) });
+}, httpOnly);
+
+// In-page navigations (single-page sites, "#S3-E4" episode links) keep the same document.
+// A new path or hash allows one more toast; streams already seen in the tab still don't prompt.
+const onInPageNav = ({ tabId, frameId, url }) => {
+  const u = frameId === 0 && parse(url);
+  if (!u || !tabs.has(tabId)) return;
+  const t = tabs.get(tabId);
+  if (t.page === pageKey(u)) return;
+  t.page = pageKey(u);
+  t.prompted = false;
+};
+chrome.webNavigation.onReferenceFragmentUpdated.addListener(onInPageNav, httpOnly);
+chrome.webNavigation.onHistoryStateUpdated.addListener(onInPageNav, httpOnly);
+
+chrome.tabs.onRemoved.addListener(dropTab); // no "tabs" permission needed
 
 // Open requests come only from the injected toast (pages can't message this extension).
 chrome.runtime.onMessage.addListener((msg, sender, reply) => {
@@ -100,8 +198,12 @@ chrome.runtime.onMessage.addListener((msg, sender, reply) => {
 
 // Runs in the page's isolated world. Must be self-contained.
 function showToast(streamUrl, referrer) {
-  if (window.__m3u8vlcShown) return; // once per page load
-  window.__m3u8vlcShown = true;
+  // Once per page URL (a new episode on a single-page site counts as a new page), one toast at a time.
+  const old = document.querySelector("m3u8-vlc-toast");
+  if (window.__m3u8vlcShown === location.href || (old && window.__m3u8vlcUrl === streamUrl)) return;
+  old?.remove(); // a toast left from the previous page would open the wrong stream
+  window.__m3u8vlcShown = location.href;
+  window.__m3u8vlcUrl = streamUrl;
 
   // Custom tag + !important so page CSS can't hide or move the toast.
   const host = document.createElement("m3u8-vlc-toast");
